@@ -379,7 +379,24 @@ const cliEventId =
   (arg("event", process.env.EVENT || "").toLowerCase() || null);
 const TARGET_OVERRIDDEN = !!cliEventId;
 if (cliEventId) EVENT = cliEventId;
-const isNonCoin = (r) => r.package_name !== "1 活動蝦幣"; // 券 + 10幣 都算
+function classifyPrize(row) {
+  const name = String(row.package_name || "");
+  const type = Number(row.prize_type);
+  if (type === 2) {
+    const quantity = name.match(/(?:^|\D)(10|1)(?:\D|$)/)?.[1];
+    if (quantity === "1") return "coin1";
+    if (quantity === "10") return "coin10";
+  } else if (type === 1) {
+    const amount = name.match(/(?:^|\D)(100|50|30)(?:\D|$)/)?.[1];
+    if (amount) return `voucher${amount}`;
+  }
+  return "unclassified";
+}
+function countPrizes(rows) {
+  const counts = { coin1: 0, coin10: 0, voucher30: 0, voucher50: 0, voucher100: 0, unclassified: 0 };
+  for (const row of rows) counts[classifyPrize(row)]++;
+  return counts;
+}
 const now = () => Date.now() / 1000;
 const fmt = (t) => new Date(t * 1000).toLocaleString("zh-TW", { timeZone: "Asia/Taipei" });
 
@@ -681,31 +698,35 @@ async function oneCycle() {
     const inWin = rows.filter((r) => r.lucky_time > observedAt - CFG.window && r.lucky_time <= observedAt);
     const total = inWin.length;
     const uniqUsers = new Set(inWin.map((r) => r.user_id).filter(Boolean)).size;
-    const non = inWin.filter(isNonCoin);
-    const nCoin1 = inWin.filter((r) => r.package_name === "1 活動蝦幣").length;
-    const n30 = inWin.filter((r) => r.package_name.includes("30")).length;
-    const n50 = inWin.filter((r) => r.package_name.includes("50")).length;
-    const n100 = inWin.filter((r) => r.package_name.includes("100")).length;
-    const nCoin10 = inWin.filter((r) => isNonCoin(r) && r.prize_type === 2).length;
-    const frac = total ? (non.length / total) * 100 : 0;
+    const prizeCounts = countPrizes(inWin);
+    const nCoin1 = prizeCounts.coin1;
+    const nCoin10 = prizeCounts.coin10;
+    const n30 = prizeCounts.voucher30;
+    const n50 = prizeCounts.voucher50;
+    const n100 = prizeCounts.voucher100;
+    const classifiedTotal = nCoin1 + nCoin10 + n30 + n50 + n100;
+    const unclassified = total - classifiedTotal;
+    const nonCount = nCoin10 + n30 + n50 + n100;
+    const frac = classifiedTotal ? (nonCount / classifiedTotal) * 100 : null;
     const leftMin = left == null ? null : Math.round(left / 60);
 
     const lagColor = lag <= CFG.freshLag ? C.green : lag <= CFG.freshLag * 3 ? C.yellow : C.red;
-    const fracColor = frac >= CFG.frac * 100 ? C.red : C.green;
+    const fracColor = frac != null && frac >= CFG.frac * 100 ? C.red : C.green;
     const modeColor = feedMode ? C.magenta : C.blue;
     const modeLabel = feedMode ? "feed模式" : `距結束≈${leftMin == null ? "?" : leftMin}分`;
-    const bar = "█".repeat(Math.min(20, Math.round((frac / 100) * 20))).padEnd(20);
+    const bar = frac == null ? "                    " : "█".repeat(Math.min(20, Math.round((frac / 100) * 20))).padEnd(20);
     log(
       `${color(C.cyan, `lag=${Math.round(lag)}s`)}` +
       `${stale ? color(C.yellow, " ⚠STALE") : ""}` +
       ` | 近${CFG.window}s: ${color(C.green, total)}中獎（獨立用戶 ${color(C.green, uniqUsers)}）` +
-      ` 非1幣=${color(fracColor, non.length)}(${color(fracColor, frac.toFixed(1))}%) ${color(C.dim, bar)}` +
+      ` 已分類獎項=${classifiedTotal}，未分類/無獎=${unclassified}` +
+      ` 非1幣=${color(fracColor, nonCount)}(${color(fracColor, frac == null ? "N/A" : frac.toFixed(1))}%) ${color(C.dim, bar)}` +
       ` [1幣${nCoin1}/30券${n30}/50券${n50}/100券${n100}/10幣${nCoin10}]` +
       ` | ${color(modeColor, modeLabel)}`
     );
 
     // burst 判斷
-    const enough = total >= CFG.minWinners;
+    const enough = classifiedTotal >= CFG.minWinners;
     // 只有「非1幣佔比 ≥ 門檻（預設 90%）」才通知；不再用筆數門檻
     const hit = enough && frac >= CFG.frac * 100;
     let alerted = 0;
@@ -715,23 +736,25 @@ async function oneCycle() {
     const baseTotalAvg = totalHist.length >= 3
       ? totalHist.slice(-CFG.volumeWindow).reduce((a, b) => a + b, 0) / Math.min(totalHist.length, CFG.volumeWindow)
       : 0;
-    const volumeHit = enough && baseTotalAvg > 0 && total >= baseTotalAvg * CFG.volumeSpike;
+    const volumeHit = total >= CFG.minWinners && baseTotalAvg > 0 && total >= baseTotalAvg * CFG.volumeSpike;
     let volumeAlerted = 0;
 
     if (hit && now() - lastAlert >= CFG.cooldown) {
       lastAlert = now();
-      const pct = (n) => (total ? ((n / total) * 100).toFixed(1) : "0.0");
+      const pct = (n) => (classifiedTotal ? ((n / classifiedTotal) * 100).toFixed(1) : "N/A");
       // 機率基準：用這次抓回的全部中獎列（近數分鐘、不重複）當「平時」基準
-      const baseTotal = rows.length;
-      const baseNon = rows.filter(isNonCoin).length;
-      const baseFrac = baseTotal ? (baseNon / baseTotal) * 100 : 0;
-      const ratioTxt = baseFrac > 0 ? (frac / baseFrac).toFixed(1) : "?";
-      const title = `🔥 非1幣率 ${frac.toFixed(1)}%（平時 ${baseFrac.toFixed(1)}%，${ratioTxt}×）`;
+      const baseCounts = countPrizes(rows);
+      const baseTotal = rows.length - baseCounts.unclassified;
+      const baseNon = baseCounts.coin10 + baseCounts.voucher30 + baseCounts.voucher50 + baseCounts.voucher100;
+      const baseFrac = baseTotal ? (baseNon / baseTotal) * 100 : null;
+      const ratioTxt = baseFrac ? (frac / baseFrac).toFixed(1) : "?";
+      const baseFracTxt = baseFrac == null ? "N/A" : baseFrac.toFixed(1) + "%";
+      const title = `🔥 非1幣率 ${frac.toFixed(1)}%（平時 ${baseFracTxt}，${ratioTxt}×）`;
       const body =
-        `近${CFG.window}秒 ${total} 人中獎，非1幣 ${non.length} 筆＝${frac.toFixed(1)}%` +
-        `（平時約 ${baseFrac.toFixed(1)}%，現在 ${ratioTxt} 倍）\n` +
+        `近${CFG.window}秒 ${total} 筆中獎紀錄：已分類獎項 ${classifiedTotal} 筆，未分類/無獎 ${unclassified} 筆\n` +
+        `已分類獎項中非1幣 ${nonCount} 筆＝${frac.toFixed(1)}%（平時約 ${baseFracTxt}，現在 ${ratioTxt} 倍）\n` +
         `各獎率：1幣 ${pct(nCoin1)}%｜30券 ${pct(n30)}%｜50券 ${pct(n50)}%｜100券 ${pct(n100)}%｜10幣 ${pct(nCoin10)}%\n` +
-        `※ 機率＝中獎者中該獎的佔比（中獎榜只列中獎者）\n` +
+        `※ 獎率只以已辨識的獎項計算；type 0 / 未辨識項目不列入\n` +
         `feed落後${Math.round(lag)}s，離結束≈${leftMin == null ? "?" : leftMin}分`;
       await sendBark(title, body);
       alerted = 1;
@@ -740,14 +763,15 @@ async function oneCycle() {
     // 爆量偵測通知（獨立於非1幣率通知）
     if (volumeHit && !hit && now() - lastVolumeAlert >= CFG.cooldown) {
       lastVolumeAlert = now();
-      const pct = (n) => (total ? ((n / total) * 100).toFixed(1) : "0.0");
+      const pct = (n) => (classifiedTotal ? ((n / classifiedTotal) * 100).toFixed(1) : "N/A");
       const spikeRatio = baseTotalAvg > 0 ? (total / baseTotalAvg).toFixed(1) : "?";
       const title = `📈 中獎人數暴增 ${spikeRatio}×（近${CFG.window}秒 ${total} 人）`;
       const body =
         `近${CFG.window}秒 ${total} 人中獎（近期平均 ${Math.round(baseTotalAvg)} 人，${spikeRatio} 倍）\n` +
         `獨立用戶 ${uniqUsers} 人\n` +
+        `已分類獎項 ${classifiedTotal} 筆，未分類/無獎 ${unclassified} 筆\n` +
         `各獎率：1幣 ${pct(nCoin1)}%｜30券 ${pct(n30)}%｜50券 ${pct(n50)}%｜100券 ${pct(n100)}%｜10幣 ${pct(nCoin10)}%\n` +
-        `※ 可能出現大量低價值獎項（哭臉 type 0 等）\n` +
+        `※ 獎率只以已辨識的獎項計算；type 0 / 未辨識項目不列入\n` +
         `feed落後${Math.round(lag)}s，離結束≈${leftMin == null ? "?" : leftMin}分`;
       await sendBark(title, body);
       volumeAlerted = 1;
@@ -760,7 +784,7 @@ async function oneCycle() {
     pushData({
       t: now(), mode: "active",
       lag: Math.round(lag), stale: stale ? 1 : 0,
-      win: CFG.window, total, non: non.length, frac: +frac.toFixed(1), uniq: uniqUsers,
+      win: CFG.window, total, non: nonCount, frac: frac == null ? null : +frac.toFixed(1), uniq: uniqUsers,
       n1: nCoin1, n30, n50, n100, n10: nCoin10,
       leftMin, alert: alerted || volumeAlerted,
     });
