@@ -3,8 +3,7 @@ name: Shopee Lucky Monitor
 on:
   workflow_dispatch:
   schedule:
-    # 每 6 小時一檔（UTC 00/06/12/18:07 → 臺北 02:07/08:07/14:07/20:07）
-    # 單檔最多 6h → 24/7 覆蓋；concurrency 確保不重疊
+    # 每 6 小時一檔；監視器會在 5h45m 後正常結束，避免碰到 runner 的 6h 上限
     - cron: "7 0,6,12,18 * * *"
 
 # 避免兩檔雲端監視重疊（重疊會重複推播）
@@ -18,7 +17,7 @@ permissions:
 jobs:
   monitor:
     runs-on: ubuntu-latest
-    timeout-minutes: 360 # 單次 run 最長 6h（--keep-alive 待機不退出，靠下一檔接續）
+    timeout-minutes: 360 # 單次 run 最長 6h；監視器會提早正常結束以保留清理時間
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -41,7 +40,7 @@ jobs:
           BARK_KEY: ${{ secrets.BARK_KEY }}
           MONITOR_FLAGS: ${{ vars.MONITOR_FLAGS }}
         run: |
-          node monitor.mjs ${MONITOR_FLAGS:---interval 60 --keep-alive}
+          node monitor.mjs --max-runtime 20700 ${MONITOR_FLAGS:---interval 60 --keep-alive}
 
       - name: Persist target (always)
         if: always()

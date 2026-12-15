@@ -135,7 +135,7 @@ function refresh(cfg){
     ch.data.labels=xs;
     ch.data.datasets[0].data=series.map(r=>r.total);
     ch.data.datasets[1].data=series.map(r=>r.non);
-    ch.data.datasets[2].data=series.map(r=>r.uniq??0);
+    ch.data.datasets[2].data=series.map(r=>r.uniq);
     ch.data.datasets[3].data=series.map(()=>12); // 爆量門檻
     // 縱軸依目前峰值留 30% 空間；suggestedMax 非硬上限，資料超過會自動再放大
     const maxV=Math.max(12,...series.map(r=>Math.max(r.total||0,r.non||0,r.uniq||0)));
@@ -143,7 +143,7 @@ function refresh(cfg){
   } else if(mild){
     ch.data.labels=xs;
     const sets=ch.data.datasets;
-    sets.forEach((s,i)=>{const k=["n30","n50","n100","n10"][i];s.data=series.map(r=>r[k]||0)});
+    sets.forEach((s,i)=>{const k=["n30","n50","n100","n10"][i];s.data=series.map(r=>r[k]??null)});
   } else if(cfg.type==="frac"){
     ch.data.labels=xs; ch.data.datasets[0].data=series.map(r=>r.frac);
     ch.data.datasets[1].data=series.map(()=>90); // 通知門檻
@@ -183,19 +183,21 @@ async function load(){
   try{
     const r=await fetch("/api/feed?minutes="+minutes);
     const d=await r.json();
-    $("status").textContent="更新 "+(new Date(d.now*1000).toLocaleString("zh-TW",{hour12:false}))+" ｜ 資料點 "+d.series.length+" ｜ "+(d.latest?(d.latest.mode==="idle"?"待機(等隔天場次)":(d.latest.leftMin!=null?"活動剩餘 "+d.latest.leftMin+" 分":"🟢 監視中 (feed 模式)")):"無資料");
+    $("status").textContent="更新 "+(new Date(d.now*1000).toLocaleString("zh-TW",{hour12:false}))+" ｜ 資料點 "+d.series.length+" ｜ "+(d.latest?(d.latest.invalid?"⚠ 資料過舊（統計暫停）":d.latest.mode==="idle"?"待機(等隔天場次)":(d.latest.leftMin!=null?"活動剩餘 "+d.latest.leftMin+" 分":"🟢 監視中 (feed 模式)")):"無資料");
     const l=d.latest||{};
     const ageSec=l.t?(d.now-l.t):999999;
     const idleNow=!l.t||l.mode==="idle";
-    if(idleNow||ageSec>300){
+    if(idleNow||ageSec>300||l.invalid){
       const b=$("banner"); b.style.display="block";
-      b.textContent="⏸ 目前無即時資料"+(l.t?("（最後更新 "+Math.round(ageSec/60)+" 分鐘前）"):"")+" — 活動已結束，監視器待機中；新場次一開會自動接上並通知";
+      b.textContent=l.invalid
+        ?"⚠ feed 落後 "+l.lag+" 秒，超過 "+l.win+" 秒統計時間窗；目前人數未知，不代表 0 人"
+        :"⏸ 目前無即時資料"+(l.t?("（最後更新 "+Math.round(ageSec/60)+" 分鐘前）"):"")+" — 活動已結束，監視器待機中；新場次一開會自動接上並通知";
     } else { $("banner").style.display="none"; }
-    $("c-mode").textContent=l.mode==="idle"?"😴待機":(l.mode==="active"?"🟢監視中":"?");
+    $("c-mode").textContent=l.invalid?"⚠資料過舊":l.mode==="idle"?"😴待機":(l.mode==="active"?"🟢監視中":"?");
     $("c-total").textContent=(l.total??"-")
     $("c-uniq").textContent=(l.uniq??"-")
     $("c-non").textContent=(l.non??"-")
-    $("c-frac").textContent=(l.frac??"-")+"%"
+    $("c-frac").textContent=l.frac==null?"-":l.frac+"%"
     $("c-lag").textContent=(l.lag??"-")+"s"
     $("c-left").textContent=(l.mode==="idle"?"—":(l.leftMin!=null?l.leftMin+"分":"feed"))
     refresh({el:"ch-total",data:d,type:"all"});

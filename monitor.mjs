@@ -79,6 +79,7 @@ const CFG = {
   rows: +arg("rows", DEFAULT.rows),
   volumeSpike: +arg("volume-spike", DEFAULT.volumeSpike),
   volumeWindow: +arg("volume-window", DEFAULT.volumeWindow),
+  maxRuntime: +arg("max-runtime", 0),
   barkKey: arg("bark-key", process.env.BARK_KEY || ""),
   barkUrl: arg("bark-url", process.env.BARK_URL || "https://api.day.app"),
   ttl: +arg("ttl", process.env.BARK_TTL || 600), // 通知在手機上保留秒數(-> 分, Bark ttl 單位=秒)
@@ -385,6 +386,7 @@ const fmt = (t) => new Date(t * 1000).toLocaleString("zh-TW", { timeZone: "Asia/
 let lastAlert = 0;
 let lastVolumeAlert = 0;
 let failStreak = 0;
+let staleDataStreak = 0;
 let announcedEnd = false;
 let feedMode = false;      // true = event id 已換（舊 id 顯示結束但 feed 仍在滾），改以 feed 活動判斷
 let staleCycles = 0;       // feed 模式：連續幾輪沒有新鮮中獎
@@ -656,7 +658,27 @@ async function oneCycle() {
     failStreak = 0;
 
     const stale = lag > CFG.freshLag ? ` ⚠STALE(lag=${Math.round(lag)}s)` : "";
-    const inWin = rows.filter((r) => r.lucky_time > now() - CFG.window);
+    if (lag > CFG.window) {
+      staleDataStreak++;
+      const lagSeconds = Math.round(lag);
+      log(`⚠ feed 落後 ${lagSeconds}s，超過 ${CFG.window}s 統計時間窗；本輪統計無效（不是 0 人）`);
+      pushData({
+        t: now(), mode: "active", lag: lagSeconds, stale: 1, invalid: 1, win: CFG.window,
+        total: null, uniq: null, non: null, frac: null,
+        n1: null, n30: null, n50: null, n100: null, n10: null,
+        leftMin: left == null ? null : Math.round(left / 60), alert: 0,
+      });
+      if (staleDataStreak === 3) {
+        await sendBark(
+          "⚠ 中獎榜資料延遲",
+          `feed 已連續 3 輪落後統計時間窗（${CFG.window}s）；本輪人數未知，不代表 0 人。資料恢復後會自動繼續監視。`
+        );
+      }
+      return "stale";
+    }
+    staleDataStreak = 0;
+    const observedAt = now();
+    const inWin = rows.filter((r) => r.lucky_time > observedAt - CFG.window && r.lucky_time <= observedAt);
     const total = inWin.length;
     const uniqUsers = new Set(inWin.map((r) => r.user_id).filter(Boolean)).size;
     const non = inWin.filter(isNonCoin);
@@ -771,9 +793,10 @@ async function oneCycle() {
 // 24/7 待機：定時掃描「新一天的新場次」
 // 偵測方式 1: 同一個 event ID 的 settings 滾到新的一天（begin_time 是今天）
 // 偵測方式 2: 中獎榜 feed 恢復滾動（event ID 每天換的場合，靠 feed 判斷即可）
-async function idleScan() {
-  while (true) {
-    await sleep(300_000); // 每 5 分鐘掃一次
+async function idleScan(deadline = Infinity) {
+  while (Date.now() < deadline - 120_000) {
+    await sleep(Math.min(300_000, Math.max(0, deadline - Date.now() - 120_000))); // 每 5 分鐘掃一次
+    if (Date.now() >= deadline - 120_000) return false;
     try {
       // 1) 同一 event 是否滾到新的一天（module-only 模式沒有 event id，跳過）
       if (!MODULE_ONLY) try {
@@ -784,7 +807,7 @@ async function idleScan() {
           const begin = st.data?.basic?.begin_time;
           log(`🆕 偵測到新場次（同一 event id，${fmt(begin)} 開始，結束 ${st.end}）`);
           await sendBark("🆕 幸運蝦轉盤新場次開跑", `${fmt(begin)} 開跑，結束 ${st.end}。監視器已自動接上。`);
-          return;
+          return true;
         }
       } catch { /* event id 失效 → 走 feed 偵測 */ }
       // 2) feed 是否真的在滾（必須夠新鮮；舊場次殘留的中獎不算）
@@ -795,7 +818,7 @@ async function idleScan() {
         feedMode = true;
         log(`🆕 偵測到新場次（feed 恢復滾動，event ID 未知，lag=${Math.round(lag)}s）`);
         await sendBark("🆕 偵測到新場次開跑", "中獎榜開始滾動（新的一天活動）。監視器已自動接上。");
-        return;
+        return true;
       }
       log("⏳ 待機中…（每 5 分鐘掃描新場次）");
       pushData({ t: now(), mode: "idle" });
@@ -809,7 +832,7 @@ async function idleScan() {
             await switchModule(mod, "module 掃描發現新場次");
             log(`🆕 module 掃描發現新場次 module ${mod}（event id 未知，feed 模式）`);
             await sendBark("🆕 幸運蝦轉盤新場次開跑", `module 掃描發現新場次（module ${mod}，event id 未知）。監視器已自動接上。`);
-            return;
+            return true;
           }
         } catch (e) { log(`⚠ module 掃描失敗: ${e.message.slice(0, 80)}`); }
       }
@@ -821,7 +844,7 @@ async function idleScan() {
             await switchEvent(fb.match.id, "FB 社團發現「" + (fb.match.name || fb.match.from) + "」");
             log(`🆕 FB 社團發現新場次開跑（結束 ${fb.match.end}，剩 ${Math.round(fb.match.left / 60)} 分）`);
             await sendBark("🆕 幸運蝦轉盤新場次開跑", "從賣場社團貼文發現「" + (fb.match.name || fb.match.id) + "」。監視器已自動接上。");
-            return;
+            return true;
           }
           if (fb.announced) {
             log("🔔 FB 社團公告轉盤開跑（貼文只有賣場頁連結，無 event id）");
@@ -842,7 +865,7 @@ async function idleScan() {
             await switchEvent(ev.id, "搜尋發現「" + (ev.name || ev.id) + "」");
             log(`🆕 搜尋發現新場次開跑（結束 ${ev.end}，剩 ${Math.round(ev.left / 60)} 分）`);
             await sendBark("🆕 幸運蝦轉盤新場次開跑", "搜尋發現新的活動「" + (ev.name || ev.id) + "」。監視器已自動接上。");
-            return;
+            return true;
           }
           if (res.others.length) log(`🔎 發現 ${res.others.length} 個他店場次（模板不符不接）：${res.others.slice(0, 3).map((o) => o.name || o.id).join("、")}…`);
           else log("🔎 搜尋未發現新的進行中場次");
@@ -854,10 +877,12 @@ async function idleScan() {
       log(`❌ 待機掃描失敗: ${e.message.slice(0, 120)}`);
     }
   }
+  return false;
 }
 
 // ----------------------------------------------------------------------------
 async function main() {
+  const runtimeDeadline = CFG.maxRuntime > 0 ? Date.now() + CFG.maxRuntime * 1000 : Infinity;
   // 互動式終端機、無明確模式旗標 → 預設先開啟設定並顯示說明
   const interactiveStart = process.stdin.isTTY && !CFG.test && !CFG.once && !CFG.setup && !CFG.menu && !CFG.noBark && !CFG.keepAlive && !process.argv.includes("--link") && !process.argv.includes("--add") && !process.argv.includes("--url") && !process.argv.includes("--event") && !process.argv.includes("--fb-check");
   if (interactiveStart) {
@@ -1012,17 +1037,21 @@ async function main() {
   }
   // 主迴圈（async while 取代 setInterval，支援待機/長間隔切換）
   while (true) {
+    if (Date.now() >= runtimeDeadline - 120_000) {
+      log("⏹ 已達執行時間上限，正常結束以便保存監視目標。");
+      break;
+    }
     const t0 = Date.now();
     const r = await oneCycle();
     if (r === "ended") {
       if (!CFG.keepAlive) { log("活動結束，監視器退出。"); process.exit(0); }
       log("🎉 本場結束 → 進入 24h 待機（每 5 分鐘掃描新場次）。");
-      await idleScan(); // 直到找到新場次才回傳
+      await idleScan(runtimeDeadline); // 直到找到新場次或到達執行時間上限
       continue;
     }
     // 讓「整輪週期」貼齊 interval：睡眠扣除本輪耗時（抓取較久時自動少睡）
     const dt = (Date.now() - t0) / 1000;
-    await sleep(Math.max(0, CFG.interval - dt) * 1000);
+    await sleep(Math.min(Math.max(0, CFG.interval - dt) * 1000, runtimeDeadline - Date.now()));
   }
 }
 
