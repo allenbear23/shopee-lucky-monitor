@@ -390,6 +390,26 @@ function countPrizes(rows) {
   for (const row of rows) counts[classifyPrize(row)]++;
   return counts;
 }
+// 本店（蝦皮直營 sellerlck）獎項特徵：活動蝦幣 + 固定三種門檻券
+const TARGET_VOUCHERS = new Set([
+  "折NT$30元, 低消NT$100",
+  "折NT$50元, 低消NT$100",
+  "折NT$100元, 低消NT$500",
+]);
+function isTargetStoreConfig(data) {
+  const names = [];
+  for (const p of data || []) {
+    if (Number(p.prize_type) === 0) continue; // 無獎項
+    const info = p.prize_info || {};
+    const name = info.coin?.name || info.voucher?.name || info.product?.name || "";
+    if (name) names.push(String(name));
+  }
+  if (!names.length) return false;
+  if (!names.some((n) => n.includes("活動蝦幣"))) return false;
+  // 必須有本店固定門檻券；只有「活動蝦幣」而沒有券的轉盤通常是別家賣場/直播遊戲
+  if (!names.some((n) => TARGET_VOUCHERS.has(n))) return false;
+  return names.every((n) => n.includes("活動蝦幣") || TARGET_VOUCHERS.has(n));
+}
 const now = () => Date.now() / 1000;
 const fmt = (t) => new Date(t * 1000).toLocaleString("zh-TW", { timeZone: "Asia/Taipei" });
 
@@ -541,27 +561,67 @@ async function discoverActiveModule() {
   const base = +DRAWMOD || 0;
   if (!base) return null;
   if (moduleCursor < base + 1) moduleCursor = base + 1;
-  const end = base + 10000;
-  const stop = Math.min(moduleCursor + 39, end); // 每輪掃 40 個，分散請求
-  for (let id = moduleCursor; id <= stop; id++) {
-    moduleCursor = id + 1;
+  const end = base + 50000;
+  const stop = Math.min(moduleCursor + 199, end); // 每輪最多檢查 200 個 id（config 查存在 + 特徵）
+
+  const checkActive = async (id) => {
     try {
-      const r = await fetch(`https://games.shopee.tw/gameplatform/api/v2/goluckydraw/prize/list/module/${id}?appid=${APPID}&offset=0&limit=10`, {
+      const lr = await fetch(`https://games.shopee.tw/gameplatform/api/v2/goluckydraw/prize/list/module/${id}?appid=${APPID}&offset=0&limit=10`, {
         headers: { "User-Agent": UA, Referer: "https://games.shopee.tw/sellerlck/" },
       });
-      if (!r.ok) { if (r.status === 403 || r.status === 429) { moduleCursor = base + 1; break; } continue; }
-      const j = await r.json().catch(() => null);
-      const rows = (j && j.data) || [];
-      if (!rows.length) continue;
+      if (!lr.ok) return false;
+      const lj = await lr.json().catch(() => null);
+      const rows = (lj && lj.data) || [];
+      if (!rows.length) return false;
       const latest = Math.max(...rows.map((x) => x.lucky_time || 0));
-      if (now() - latest > ACTIVE_LAG) continue;
-      addDiscovered(id, "自動掃描發現");
+      if (now() - latest > ACTIVE_LAG) return false;
+      // 只接本店（活動蝦幣 + 固定門檻券）的場次，避免掃到別家賣場的活躍轉盤
+      const cr = await fetch(`https://games.shopee.tw/gameplatform/api/v2/goluckydraw/prize/config/module/${id}?appid=${APPID}`, {
+        headers: { "User-Agent": UA, Referer: "https://games.shopee.tw/sellerlck/" },
+      });
+      if (!cr.ok) return false;
+      const cj = await cr.json().catch(() => null);
+      return isTargetStoreConfig(cj?.data);
+    } catch { return false; }
+  };
+
+  // 先重查曾見過的本店 module（上次可能已建立但還沒有中獎資料，現在可能開始滾了）
+  const known = [...discovered].filter((id) => id < moduleCursor || id > stop).sort((a, b) => b - a).slice(0, 30);
+  for (const id of known) {
+    if (await checkActive(id)) {
+      addDiscovered(id, "重查發現新場次");
       try { saveTarget(); } catch {}
       return id;
-    } catch {}
-    await sleep(250);
+    }
+    await sleep(100);
   }
-  if (moduleCursor > end) moduleCursor = base + 1; // 掃完一輪，下輪從頭（保留游標而非歸零）
+
+  for (let id = moduleCursor; id <= stop; id++) {
+    try {
+      // 用 config 判斷 module 是否存在：即使尚無中獎紀錄（list 為 null）也能發現已配發的 module
+      const cr = await fetch(`https://games.shopee.tw/gameplatform/api/v2/goluckydraw/prize/config/module/${id}?appid=${APPID}`, {
+        headers: { "User-Agent": UA, Referer: "https://games.shopee.tw/sellerlck/" },
+      });
+      if (!cr.ok) { moduleCursor = id; break; } // 暫時性錯誤：停在同一個 id，下一輪重試
+      const cj = await cr.json().catch(() => null);
+      if (!cj || cj.code === 208 || !Array.isArray(cj.data)) {
+        // 尚未配發到這個 id：停在 frontier，之後新場次配到這個 id 才不會被跳過
+        moduleCursor = id;
+        break;
+      }
+      moduleCursor = id + 1; // 此 id 已存在 → 往後推進
+      if (!isTargetStoreConfig(cj.data)) continue; // 其他賣場/遊戲的 module
+      addDiscovered(id, "掃描發現本店 module");
+      if (!(await checkActive(id))) continue; // 尚無中獎資料或尚未滾動；已記在 discovered，待機時會重查
+      try { saveTarget(); } catch {}
+      return id;
+    } catch {
+      moduleCursor = id;
+      break;
+    } finally {
+      await sleep(100);
+    }
+  }
   try { saveTarget(); } catch {}
   return null;
 }
@@ -662,6 +722,17 @@ async function oneCycle() {
     }
     failStreak = 0;
 
+    // feed 模式：靠 feed 新鮮度判斷本場是否結束（連續 3 輪落後超過門檻）
+    // 必須放在 stale/超出統計窗的提前 return 之前，否則 feed 停止後會永遠卡在 stale。
+    if (lag <= FEED_END_LAG) staleCycles = 0;
+    else if (feedMode && ++staleCycles >= 3) {
+      log(`🎉 feed 停止滾動（落後 ${Math.round(lag)}s）→ 本場結束，進入待機`);
+      feedMode = false;
+      staleCycles = 0;
+      announcedEnd = false;
+      return "ended";
+    }
+
     const stale = lag > CFG.freshLag ? ` ⚠STALE(lag=${Math.round(lag)}s)` : "";
     if (lag > CFG.window) {
       staleDataStreak++;
@@ -753,17 +824,6 @@ async function oneCycle() {
       drawChart();
     }
 
-    // feed 模式：靠 feed 新鮮度判斷本場是否結束（連續多輪落後超過門檻）
-    if (feedMode) {
-      if (lag <= FEED_END_LAG) staleCycles = 0;
-      else if (++staleCycles >= 3) {
-        log(`🎉 feed 停止滾動（落後 ${Math.round(lag)}s）→ 本場結束，進入待機`);
-        feedMode = false;
-        staleCycles = 0;
-        announcedEnd = false;
-        return "ended";
-      }
-    }
     return "ok";
   } catch (e) {
     if (++failStreak === 3) await sendBark("⚠ 監視器連線失敗", e.message.slice(0, 200));
@@ -778,8 +838,6 @@ async function oneCycle() {
 // 偵測方式 2: 中獎榜 feed 恢復滾動（event ID 每天換的場合，靠 feed 判斷即可）
 async function idleScan(deadline = Infinity) {
   while (Date.now() < deadline - 120_000) {
-    await sleep(Math.min(300_000, Math.max(0, deadline - Date.now() - 120_000))); // 每 5 分鐘掃一次
-    if (Date.now() >= deadline - 120_000) return false;
     try {
       // 1) 同一 event 是否滾到新的一天（module-only 模式沒有 event id，跳過）
       if (!MODULE_ONLY) try {
@@ -819,46 +877,12 @@ async function idleScan(deadline = Infinity) {
           }
         } catch (e) { log(`⚠ module 掃描失敗: ${e.message.slice(0, 80)}`); }
       }
-      // 4) FB 社團情報（每天開跑的公告管道；每個掃描都跑，貼文清單 15 分鐘才重搜）
-      if (!CFG.noDiscover) {
-        try {
-          const fb = await discoverFromFb();
-          if (fb.match) {
-            await switchEvent(fb.match.id, "FB 社團發現「" + (fb.match.name || fb.match.from) + "」");
-            log(`🆕 FB 社團發現新場次開跑（結束 ${fb.match.end}，剩 ${Math.round(fb.match.left / 60)} 分）`);
-            await sendBark("🆕 幸運蝦轉盤新場次開跑", "從賣場社團貼文發現「" + (fb.match.name || fb.match.id) + "」。監視器已自動接上。");
-            return true;
-          }
-          if (fb.announced) {
-            log("🔔 FB 社團公告轉盤開跑（貼文只有賣場頁連結，無 event id）");
-            await sendBark(
-              "🔔 賣場社團公告：轉盤開跑了！",
-              "貼文：「" + fb.desc.slice(0, 60) + "…」（詳見 FB 社團）。\n若自動偵測抓不到 event id，請在 app 遊戲頁按「分享→複製連結」，然後：\n  echo \"<連結>\" > ~/shopee-sellerlck/manual-target.txt\n監視器 5 分鐘內會自動接上。"
-            );
-          }
-        } catch (e) { log(`⚠ FB 偵測失敗: ${e.message.slice(0, 100)}`); }
-      }
-      // 5) 搜尋引擎發現新場次（每 3 次掃描跑一次，節制對搜尋引擎的請求）
-      idleScanCount++;
-      if (!CFG.noDiscover && idleScanCount % 3 === 0) {
-        try {
-          const res = await discoverNewActiveEvent();
-          if (res.match) {
-            const ev = res.match;
-            await switchEvent(ev.id, "搜尋發現「" + (ev.name || ev.id) + "」");
-            log(`🆕 搜尋發現新場次開跑（結束 ${ev.end}，剩 ${Math.round(ev.left / 60)} 分）`);
-            await sendBark("🆕 幸運蝦轉盤新場次開跑", "搜尋發現新的活動「" + (ev.name || ev.id) + "」。監視器已自動接上。");
-            return true;
-          }
-          if (res.others.length) log(`🔎 發現 ${res.others.length} 個他店場次（模板不符不接）：${res.others.slice(0, 3).map((o) => o.name || o.id).join("、")}…`);
-          else log("🔎 搜尋未發現新的進行中場次");
-        } catch (e) {
-          log(`⚠ 搜尋發現失敗: ${e.message.slice(0, 100)}`);
-        }
-      }
     } catch (e) {
       log(`❌ 待機掃描失敗: ${e.message.slice(0, 120)}`);
     }
+    const waitMs = Math.min(300_000, Math.max(0, deadline - Date.now() - 120_000));
+    if (waitMs <= 0) return false;
+    await sleep(waitMs); // 每 5 分鐘掃一次
   }
   return false;
 }
@@ -881,11 +905,6 @@ async function main() {
     log(`測試 Bark → key=${CFG.barkKey ? CFG.barkKey.slice(0, 4) + "…" : "(未設定)"} url=${CFG.barkUrl}`);
     const ok = await sendBark("🧪 監視器測試", "如果收到這則通知表示 Bark 設定正確，之後 burst 才會推播。", "shopee-lucky-test");
     process.exit(ok ? 0 : 1);
-  }
-  if (process.argv.includes("--fb-check")) {
-    const fb = await discoverFromFb();
-    log(`FB 偵測結果：match=${fb.match ? fb.match.id + "「" + fb.match.name + "」" : "無"} announced=${fb.announced}${fb.desc ? " desc=" + fb.desc.slice(0, 60) : ""}`);
-    process.exit(0);
   }
   // 支援直接貼上轉盤連結切換：--link "https://..." 或 --url
   const cliLink = arg("link", arg("add", "")) || "";
